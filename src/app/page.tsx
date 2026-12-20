@@ -6,7 +6,7 @@ import { useQuery } from '@tanstack/react-query';
 import { Header } from '@/components/header';
 import { RecommendSection } from '@/components/douban-section';
 import { DetailModal } from '@/components/detail-modal';
-import { AggregatedCard, aggregateResults } from '@/components/video-card';
+import { AggregatedCard, aggregateResults, type AggregatedGroup } from '@/components/video-card';
 import { useAppStore, resolveSource, isInDisabledSubscription, isSourceDisabled } from '@/lib/store';
 import { api } from '@/lib/client-api';
 import type { SearchResultItem, SourceSearchOutcome } from '@/lib/types';
@@ -21,6 +21,35 @@ import { SiteFooter } from '@/components/site-footer';
  * 首页：搜索（URL ?s= 驱动，可后退/分享）+ 豆瓣推荐。
  * 搜索状态由 React Query 管理，失败源在结果区顶部以非阻塞方式展示。
  */
+/**
+ * 搜索分类：把各源自定义的 type_name（如「动作片」「国产剧」「综艺」）归到五大类。
+ * 判定顺序：动漫/综艺 → 「XX片」结尾(电影) → 纯题材词(电影) → 含「剧」(剧集) → 备注集数(剧集) → 其他。
+ * 「剧情片」「喜剧片」都含「剧」字，必须先判「片」，否则整类电影会被误收进剧集。
+ */
+type SearchCategory = 'movie' | 'tv' | 'variety' | 'anime' | 'other';
+
+function categoryOf(group: AggregatedGroup): SearchCategory {
+  const t = (group.typeName || '').toLowerCase();
+  const r = group.remarks || '';
+  const isSeries = /全\s*\d+\s*集|更新至|完结|第\s*\d+\s*集|第\s*\d+\s*[-~]\s*\d+\s*集/.test(r);
+  if (/动漫|动画|番剧|国漫|日漫|漫改/.test(t)) return 'anime';
+  if (/综艺|真人秀|脱口秀|晚会|选秀|访谈/.test(t)) return 'variety';
+  if (/片|电影/.test(t)) return 'movie';
+  if (/剧情|喜剧|悲剧/.test(t)) return 'movie';
+  if (t.includes('剧')) return 'tv';
+  if (isSeries) return 'tv';
+  return 'other';
+}
+
+const SEARCH_CATEGORY_TABS: { key: 'all' | SearchCategory; label: string }[] = [
+  { key: 'all', label: '全部' },
+  { key: 'movie', label: '电影' },
+  { key: 'tv', label: '剧集' },
+  { key: 'variety', label: '综艺' },
+  { key: 'anime', label: '动漫' },
+  { key: 'other', label: '其他' },
+];
+
 /** 搜索结果分批渲染的批大小：一次挂载上千张卡片会明显掉帧 */
 const RESULT_PAGE_SIZE = 60;
 
@@ -172,10 +201,23 @@ function HomeContent() {
   // 跨源同名聚合：同名影片合并为一张卡片，展开后可选择具体来源
   const groups = useMemo(() => aggregateResults(list), [list]);
 
+  // 分类筛选（默认「全部」；切换分类时重置回首批）
+  const [categoryFilter, setCategoryFilter] = useState<'all' | SearchCategory>('all');
+  const filteredGroups = useMemo(
+    () => (categoryFilter === 'all' ? groups : groups.filter((g) => categoryOf(g) === categoryFilter)),
+    [groups, categoryFilter]
+  );
+  const categoryCounts = useMemo(() => {
+    const counts: Record<SearchCategory, number> = { movie: 0, tv: 0, variety: 0, anime: 0, other: 0 };
+    for (const g of groups) counts[categoryOf(g)] += 1;
+    return counts;
+  }, [groups]);
+
   // 分批渲染：新一次搜索（groups 变化）时重置回首批
   const [visibleCount, setVisibleCount] = useState(RESULT_PAGE_SIZE);
-  const visibleGroups = useMemo(() => groups.slice(0, visibleCount), [groups, visibleCount]);
+  const visibleGroups = useMemo(() => filteredGroups.slice(0, visibleCount), [filteredGroups, visibleCount]);
   useEffect(() => setVisibleCount(RESULT_PAGE_SIZE), [groups]);
+  useEffect(() => setVisibleCount(RESULT_PAGE_SIZE), [categoryFilter]);
 
   return (
     <div className="min-h-screen flex flex-col">
@@ -344,6 +386,26 @@ function HomeContent() {
               <NoSourceGuide hasSources={customAPIs.length > 0 || envSources.length > 0} />
             ) : list.length > 0 ? (
               <>
+                <div className="flex flex-wrap gap-2 mb-3">
+                  {SEARCH_CATEGORY_TABS.map(({ key, label }) => {
+                    const count = key === 'all' ? groups.length : categoryCounts[key];
+                    if (key !== 'all' && count === 0) return null;
+                    const active = categoryFilter === key;
+                    return (
+                      <button
+                        key={key}
+                        onClick={() => setCategoryFilter(key)}
+                        className={cn(
+                          'text-xs px-2.5 py-1 rounded-full transition-colors',
+                          active ? 'bg-primary text-white font-medium' : 'bg-chip text-muted hover:text-foreground'
+                        )}
+                      >
+                        {label}
+                        <span className={cn('ml-1', active ? 'text-white/70' : 'text-faint')}>{count}</span>
+                      </button>
+                    );
+                  })}
+                </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 items-start">
                   {visibleGroups.map((group) => (
                     <AggregatedCard
@@ -354,13 +416,13 @@ function HomeContent() {
                     />
                   ))}
                 </div>
-                {groups.length > visibleCount && (
+                {filteredGroups.length > visibleCount && (
                   <div className="flex justify-center mt-4">
                     <button
                       className="btn-ghost btn-sm"
                       onClick={() => setVisibleCount((v) => v + RESULT_PAGE_SIZE)}
                     >
-                      加载更多（还有 {groups.length - visibleCount} 部）
+                      加载更多（还有 {filteredGroups.length - visibleCount} 部）
                     </button>
                   </div>
                 )}
